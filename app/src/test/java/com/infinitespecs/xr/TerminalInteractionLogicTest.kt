@@ -80,4 +80,82 @@ class TerminalInteractionLogicTest {
         val fallback = TerminalInteractionLogic.resolveSttFallbackText("Client: recognizer not available")
         assertEquals("Run debug build and test stage rig left", fallback)
     }
+
+    // ── resolveVoiceAction ───────────────────────────────────────────────────
+
+    private val permissionOptions = listOf("Yes", "Yes, and always allow Bash `git push` for this project", "No")
+
+    private fun voice(transcript: String, agentState: String = "IDLE", options: List<String> = emptyList()) = TerminalInteractionLogic.resolveVoiceAction(transcript, agentState, options)
+
+    @Test
+    fun `with nothing pending, speech becomes a prompt`() {
+        assertEquals(
+            TerminalInteractionLogic.VoiceAction.SubmitPrompt("Run the tests"),
+            voice("  Run the tests "),
+        )
+    }
+
+    @Test
+    fun `blank speech does nothing`() {
+        assertEquals(TerminalInteractionLogic.VoiceAction.None, voice("   "))
+    }
+
+    @Test
+    fun `approve and deny synonyms pick the permission options`() {
+        assertEquals(
+            TerminalInteractionLogic.VoiceAction.SelectOption("Yes"),
+            voice("Approve.", "AWAITING_INPUT", permissionOptions),
+        )
+        assertEquals(
+            TerminalInteractionLogic.VoiceAction.SelectOption("No"),
+            voice("deny", "AWAITING_INPUT", permissionOptions),
+        )
+    }
+
+    @Test
+    fun `always picks the generated always-allow option`() {
+        assertEquals(
+            TerminalInteractionLogic.VoiceAction.SelectOption(permissionOptions[1]),
+            voice("always allow", "AWAITING_INPUT", permissionOptions),
+        )
+    }
+
+    @Test
+    fun `an option can be chosen by saying its name`() {
+        assertEquals(
+            TerminalInteractionLogic.VoiceAction.SelectOption("Spaces"),
+            voice("spaces", "AWAITING_INPUT", listOf("Tabs", "Spaces")),
+        )
+    }
+
+    @Test
+    fun `yes does not pick an arbitrary answer to a question`() {
+        assertEquals(
+            TerminalInteractionLogic.VoiceAction.Unmatched,
+            voice("yes", "AWAITING_INPUT", listOf("Tabs", "Spaces")),
+        )
+    }
+
+    @Test
+    fun `unmatched speech while a choice is pending never becomes a prompt`() {
+        assertEquals(
+            TerminalInteractionLogic.VoiceAction.Unmatched,
+            voice("delete everything", "AWAITING_INPUT", permissionOptions),
+        )
+    }
+
+    @Test
+    fun `stop interrupts only while the agent is busy`() {
+        assertEquals(TerminalInteractionLogic.VoiceAction.Interrupt, voice("Stop!", "EXECUTING"))
+        assertEquals(TerminalInteractionLogic.VoiceAction.Interrupt, voice("cancel", "THINKING"))
+        assertEquals(TerminalInteractionLogic.VoiceAction.SubmitPrompt("stop"), voice("stop", "IDLE"))
+    }
+
+    @Test
+    fun `a longer sentence containing stop is still a prompt`() {
+        assertEquals(
+            TerminalInteractionLogic.VoiceAction.SubmitPrompt("stop using tabs"),
+            voice("stop using tabs", "THINKING"),
+        )
+    }
 }

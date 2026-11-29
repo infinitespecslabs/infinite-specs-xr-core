@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 
 /**
@@ -86,12 +88,31 @@ class McpSpecificationBridge(
     private val _inboundStateStream = MutableSharedFlow<AgentStatePayload>()
     val inboundStateStream: Flow<AgentStatePayload> = _inboundStateStream
 
+    // The conversation itself, kept apart from the log stream so presenters can
+    // assemble streamed text into whole messages instead of one row per token.
+    private val _inboundTranscriptStream = MutableSharedFlow<TranscriptEvent>()
+    val inboundTranscriptStream: Flow<TranscriptEvent> = _inboundTranscriptStream
+
     private val _sessionsFlow = MutableStateFlow<List<SessionInfo>>(emptyList())
     val sessionsFlow: StateFlow<List<SessionInfo>> = _sessionsFlow
 
     // Active interactive prompt details
     var lastPermissionRequest: PermissionRequestEvent? = null
     var lastQuestionRequest: UserQuestionEvent? = null
+
+    sealed interface TranscriptEvent {
+        /** A fragment of the agent's reply; fragments arrive in order and concatenate. */
+        data class AgentText(val delta: String) : TranscriptEvent
+
+        /** The agent closed the current text block. */
+        data object AgentTextEnd : TranscriptEvent
+
+        /** A prompt sent to the session, echoed back by the daemon. */
+        data class UserPrompt(val text: String) : TranscriptEvent
+
+        /** The turn finished. [text] is the final reply on success, the error on failure. */
+        data class Result(val success: Boolean, val text: String) : TranscriptEvent
+    }
 
     @Serializable
     data class AgentStatePayload(
@@ -182,18 +203,30 @@ class McpSpecificationBridge(
             val baseElement = jsonParser.parseToJsonElement(jsonStr)
             val jsonObject = baseElement.jsonObject
 
+            val eventType = (jsonObject["type"] as? JsonPrimitive)?.contentOrNull
+
             when {
+                // 0. Echo of a submitted prompt. It has the same shape as a text
+                // delta, so it has to be told apart by its declared type.
+                eventType == "user_prompt" -> {
+                    val userPrompt = jsonParser.decodeFromString<TextDeltaEvent>(jsonStr)
+                    _inboundTranscriptStream.emit(TranscriptEvent.UserPrompt(userPrompt.text))
+                }
+
                 // 1. Status event
                 jsonObject.containsKey("state") && jsonObject.containsKey("sessionId") && !jsonObject.containsKey("success") -> {
                     val status = jsonParser.decodeFromString<StatusEvent>(jsonStr)
                     val displayState = mapAgentState(status.state)
                     _inboundStateStream.emit(AgentStatePayload(state = displayState))
+                    if (status.state == "text_end") {
+                        _inboundTranscriptStream.emit(TranscriptEvent.AgentTextEnd)
+                    }
                 }
 
                 // 2. Text delta stream
                 jsonObject.containsKey("text") && !jsonObject.containsKey("sessionId") && !jsonObject.containsKey("toolName") -> {
                     val delta = jsonParser.decodeFromString<TextDeltaEvent>(jsonStr)
-                    _inboundLogStream.emit(delta.text)
+                    _inboundTranscriptStream.emit(TranscriptEvent.AgentText(delta.text))
                 }
 
                 // 3. Tool execution start
@@ -252,7 +285,7 @@ class McpSpecificationBridge(
                             log = "Session complete. Cost: \$${String.format("%.3f", result.costUsd)} (${result.turns} turns)",
                         ),
                     )
-                    _inboundLogStream.emit("Result: $statusText - ${result.text}")
+                    _inboundTranscriptStream.emit(TranscriptEvent.Result(result.success, result.text))
                 }
             }
         } catch (e: Exception) {
