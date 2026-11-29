@@ -13,6 +13,7 @@ package com.infinitespecs.xr
 
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -33,22 +34,28 @@ import androidx.xr.compose.subspace.SpatialPanel
 import androidx.xr.compose.subspace.layout.SubspaceModifier
 import androidx.xr.compose.subspace.layout.height
 import androidx.xr.compose.subspace.layout.movable
+import androidx.xr.compose.subspace.layout.resizable
 import androidx.xr.compose.subspace.layout.width
+import androidx.xr.compose.unit.DpVolumeSize
 import androidx.xr.runtime.DeviceTrackingMode
 import androidx.xr.runtime.PlaneTrackingMode
 import androidx.xr.runtime.Session
 import androidx.xr.runtime.math.Ray
+import com.infinitespecs.xr.audio.AgentCueLogic
+import com.infinitespecs.xr.audio.AudioCuePlayer
 import com.infinitespecs.xr.bridge.McpSpecificationBridge
 import com.infinitespecs.xr.perception.LocalAndroidSpeechEngine
 import com.infinitespecs.xr.perception.SpatialIntentParser
 import com.infinitespecs.xr.perception.SpeechTranscriptionEngine
 import com.infinitespecs.xr.ui.InfiniteSpecsTerminalHudPanel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Root activity for the Infinite Specs XR application.
@@ -67,14 +74,12 @@ class MainActivity : ComponentActivity() {
 
     // ── UI state ─────────────────────────────────────────────────────────────
 
-    private val _agentState = MutableStateFlow("OFFLINE")
-    private val _inputPrompt = MutableStateFlow("")
-    private val _inputOptions = MutableStateFlow<List<String>>(emptyList())
-    private val _inputDetail = MutableStateFlow("")
-    private val _isListening = MutableStateFlow(false)
-    private val _promptInput = MutableStateFlow("")
-    private val _viewMode = MutableStateFlow("SPACE")
-    private val _logs = MutableStateFlow<List<String>>(emptyList())
+    /** Shared by every presenter; see [TerminalUiStateHolder]. */
+    private val ui = TerminalUiStateHolder()
+
+    private var cuePlayer: AudioCuePlayer? = null
+    private val cueGate = AgentCueLogic.Gate()
+    private var pendingSendJob: Job? = null
 
     private var session: Session? = null
 
@@ -85,31 +90,53 @@ class MainActivity : ComponentActivity() {
     private val handPermission = "android.permission.HAND_TRACKING"
     private val audioPermission = "android.permission.RECORD_AUDIO"
 
-    private val requestPermissionLauncher =
+    /** Only the gaze pipeline needs these, so they are requested when it first runs, not at launch. */
+    private val sensorPermissions = arrayOf(
+        planePermission,
+        planeCoarsePermission,
+        cameraPermission,
+        eyePermission,
+        handPermission,
+    )
+    private var sensorPermissionsRequested = false
+
+    private fun hasPermission(permission: String): Boolean = ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasPlanePermission(): Boolean = hasPermission(planePermission) || hasPermission(planeCoarsePermission)
+
+    private val micPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                ui.appendLog("Permission granted: Audio recording active")
+                startVoiceDictation()
+            } else {
+                ui.showNotice("Microphone is off. Type your prompt instead.")
+            }
+        }
+
+    private val sensorPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { permissions ->
             val planeGranted = permissions[planePermission] ?: permissions[planeCoarsePermission] ?: false
             val cameraGranted = permissions[cameraPermission] ?: false
             val eyeGranted = permissions[eyePermission] ?: false
             val handGranted = permissions[handPermission] ?: false
-            val audioGranted = permissions[audioPermission] ?: false
 
             if (planeGranted) {
-                _logs.value = (_logs.value + "Permission granted: Plane tracking active").takeLast(5)
+                ui.appendLog("Permission granted: Plane tracking active")
             }
             if (cameraGranted) {
-                _logs.value = (_logs.value + "Permission granted: Camera tracking active").takeLast(5)
+                ui.appendLog("Permission granted: Camera tracking active")
             }
             if (eyeGranted) {
-                _logs.value = (_logs.value + "Permission granted: Eye tracking active").takeLast(5)
+                ui.appendLog("Permission granted: Eye tracking active")
             }
             if (handGranted) {
-                _logs.value = (_logs.value + "Permission granted: Hand tracking active").takeLast(5)
-            }
-            if (audioGranted) {
-                _logs.value = (_logs.value + "Permission granted: Audio recording active").takeLast(5)
+                ui.appendLog("Permission granted: Hand tracking active")
             }
 
             configureSession(enablePlanes = planeGranted)
+            // Run with whatever was granted; the pipeline degrades to a floating context.
+            triggerPerceptionPipeline()
         }
 
     private fun configureSession(enablePlanes: Boolean = true) {
@@ -129,12 +156,12 @@ class MainActivity : ComponentActivity() {
                 s.configure(newConfig)
             } catch (e: SecurityException) {
                 Log.e("MainActivity", "Security Exception during session configuration", e)
-                _logs.value = (_logs.value + "Security Error: Missing permissions").takeLast(5)
+                ui.appendLog("Security Error: Missing permissions")
                 // Fallback to basic tracking if planes fail
                 if (enablePlanes) configureSession(enablePlanes = false)
             } catch (e: Exception) {
                 Log.e("MainActivity", "Error configuring session", e)
-                _logs.value = (_logs.value + "Error configuring session: ${e.message}").takeLast(5)
+                ui.appendLog("Error configuring session: ${e.message}")
             }
         }
     }
@@ -145,6 +172,13 @@ class MainActivity : ComponentActivity() {
      */
     private fun triggerPerceptionPipeline() {
         Log.d("MainActivity", "triggerPerceptionPipeline called")
+        if (!sensorPermissionsRequested && sensorPermissions.any { !hasPermission(it) }) {
+            sensorPermissionsRequested = true
+            ui.showNotice(SENSOR_RATIONALE)
+            ui.appendLog(SENSOR_RATIONALE)
+            sensorPermissionLauncher.launch(sensorPermissions)
+            return
+        }
         val currentSession = session ?: run {
             Log.e("MainActivity", "Session is null")
             return
@@ -155,7 +189,7 @@ class MainActivity : ComponentActivity() {
             ArDevice.getInstance(currentSession)
         } catch (_: IllegalStateException) {
             Log.w("MainActivity", "Tracking not active")
-            _logs.value = (_logs.value + "Error: Tracking not active").takeLast(5)
+            ui.appendLog("Error: Tracking not active")
             return
         }
 
@@ -179,15 +213,14 @@ class MainActivity : ComponentActivity() {
         val physicalAnchorId = primaryHit?.let { "anchor_${it.trackable.hashCode()}" } ?: "floating_context"
 
         if (primaryHit != null) {
-            _logs.value = (_logs.value + "Hit detected: ${primaryHit.distance.format(2)}m").takeLast(5)
+            ui.appendLog("Hit detected: ${primaryHit.distance.format(2)}m")
         } else if (!planeTrackingActive) {
-            _logs.value = (_logs.value + "Planes disabled: using floating context").takeLast(5)
+            ui.appendLog("Planes disabled: using floating context")
         }
 
         lifecycleScope.launch {
-            _agentState.value = "THINKING"
-            _inputPrompt.value = ""
-            _inputOptions.value = emptyList()
+            ui.setAgentState("THINKING")
+            ui.clearPendingInput()
             delay(1500.milliseconds) // Simulate some telemetry processing latency
 
             val intent = parser.parseTokensToSchemaConstraint(
@@ -200,7 +233,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun submitAgentInput(selectedOption: String) {
-        _logs.value = (_logs.value + "Submitting choice: $selectedOption").takeLast(5)
+        ui.appendLog("Submitting choice: $selectedOption")
         when (
             val action = TerminalInteractionLogic.resolveAgentInputAction(
                 selectedOption = selectedOption,
@@ -218,25 +251,38 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Entry point for the dictate/speak control: asks for the microphone the first time it is needed. */
+    private fun onDictationRequested() {
+        if (!hasPermission(audioPermission)) {
+            ui.showNotice(MIC_RATIONALE)
+            ui.appendLog(MIC_RATIONALE)
+            micPermissionLauncher.launch(audioPermission)
+            return
+        }
+        startVoiceDictation()
+    }
+
     private fun startVoiceDictation() {
-        _isListening.value = true
+        cancelPendingSend()
+        ui.setListening(true)
         speechEngine.startListening(
             onResult = { text ->
-                _isListening.value = false
+                ui.setListening(false)
                 if (text.isNotEmpty()) {
-                    _promptInput.value = text
-                    _logs.value = (_logs.value + "Dictated: \"$text\"").takeLast(5)
+                    ui.appendLog("Dictated: \"$text\"")
+                    handleTranscript(text)
                 }
             },
             onError = { err ->
-                _isListening.value = false
-                _logs.value = (_logs.value + "STT: $err").takeLast(5)
+                ui.setListening(false)
+                ui.appendLog("STT: $err")
 
-                // Inject fallback simulated text on emulator if STT is not supported/configured
+                // Inject fallback simulated text on emulator if STT is not supported/configured.
+                // It only fills the field: canned text is never sent to the agent on its own.
                 val fallbackText = TerminalInteractionLogic.resolveSttFallbackText(err)
                 if (fallbackText != null) {
-                    _promptInput.value = fallbackText
-                    _logs.value = (_logs.value + "Emulator STT: \"$fallbackText\"").takeLast(5)
+                    ui.setPromptInput(fallbackText)
+                    ui.appendLog("Emulator STT: \"$fallbackText\"")
                 }
             },
         )
@@ -244,13 +290,65 @@ class MainActivity : ComponentActivity() {
 
     private fun stopVoiceDictation() {
         speechEngine.stopListening()
-        _isListening.value = false
+        ui.setListening(false)
+    }
+
+    /** Voice completes the action: it answers a pending choice, stops the agent, or sends a prompt. */
+    private fun handleTranscript(text: String) {
+        when (
+            val action = TerminalInteractionLogic.resolveVoiceAction(
+                transcript = text,
+                agentState = ui.agentState.value,
+                options = ui.inputOptions.value,
+            )
+        ) {
+            is TerminalInteractionLogic.VoiceAction.SelectOption -> submitAgentInput(action.option)
+
+            TerminalInteractionLogic.VoiceAction.Interrupt -> bridge.submitInterrupt()
+
+            is TerminalInteractionLogic.VoiceAction.SubmitPrompt -> {
+                ui.setPromptInput(action.text)
+                schedulePromptSend()
+            }
+
+            TerminalInteractionLogic.VoiceAction.Unmatched ->
+                ui.showNotice("Didn't match a choice. Say: ${ui.inputOptions.value.joinToString(" / ")}")
+
+            TerminalInteractionLogic.VoiceAction.None -> Unit
+        }
+    }
+
+    /** Sends the dictated prompt after a short window in which it can be cancelled or edited. */
+    private fun schedulePromptSend() {
+        pendingSendJob?.cancel()
+        pendingSendJob = lifecycleScope.launch {
+            for (remaining in SEND_CANCEL_WINDOW_SECONDS downTo 1) {
+                ui.setPendingSendSeconds(remaining)
+                delay(1.seconds)
+            }
+            ui.setPendingSendSeconds(null)
+            submitPromptNow(ui.promptInput.value)
+        }
+    }
+
+    private fun cancelPendingSend() {
+        pendingSendJob?.cancel()
+        pendingSendJob = null
+        ui.setPendingSendSeconds(null)
+    }
+
+    private fun submitPromptNow(text: String) {
+        cancelPendingSend()
+        if (text.isBlank()) return
+        bridge.submitPrompt(text)
+        ui.setPromptInput("")
     }
 
     private fun Float.format(digits: Int) = "%.${digits}f".format(this)
 
     override fun onDestroy() {
         super.onDestroy()
+        cuePlayer?.release()
         bridge.stop()
     }
 
@@ -260,76 +358,116 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         speechEngine = LocalAndroidSpeechEngine(this)
+        cuePlayer = AudioCuePlayer()
 
         // Start the MCP daemon server
         bridge.start()
-        _agentState.value = "IDLE"
+        ui.setAgentState("IDLE")
 
         // Listen for inbound state stream from external agents
         bridge.inboundStateStream
             .onEach { payload ->
-                _agentState.value = payload.state
-                _inputPrompt.value = payload.prompt
-                _inputOptions.value = payload.options
-                _inputDetail.value = payload.detail
-                if (payload.log.isNotEmpty()) {
-                    _logs.value = (_logs.value + payload.log).takeLast(5)
+                ui.applyAgentPayload(payload)
+                val cue = AgentCueLogic.cueFor(payload.state, payload.options)
+                if (cue != null && cueGate.tryAcquire(SystemClock.elapsedRealtime())) {
+                    cuePlayer?.play(cue)
                 }
             }
             .launchIn(lifecycleScope)
 
         // Listen for inbound logs from external agents
         bridge.inboundLogStream
-            .onEach { log ->
-                _logs.value = (_logs.value + log).takeLast(5)
+            .onEach { log -> ui.appendLog(log) }
+            .launchIn(lifecycleScope)
+
+        // The conversation itself: streamed text accumulates into whole messages.
+        bridge.inboundTranscriptStream
+            .onEach { event ->
+                when (event) {
+                    is McpSpecificationBridge.TranscriptEvent.AgentText -> ui.appendAgentText(event.delta)
+                    McpSpecificationBridge.TranscriptEvent.AgentTextEnd -> ui.endAgentText()
+                    is McpSpecificationBridge.TranscriptEvent.UserPrompt -> ui.appendUserPrompt(event.text)
+                    is McpSpecificationBridge.TranscriptEvent.Result -> ui.appendResult(event.success, event.text)
+                }
             }
             .launchIn(lifecycleScope)
+
+        // Connecting replays the session's history; keep that replay silent.
+        bridge.connectionState
+            .onEach { state ->
+                if (state == "CONNECTED") cueGate.onConnected(SystemClock.elapsedRealtime())
+            }
+            .launchIn(lifecycleScope)
+
+        // Notices are transient: each one recedes on its own.
+        lifecycleScope.launch {
+            ui.notice.collectLatest { notice ->
+                if (notice != null) {
+                    delay(NOTICE_VISIBLE_SECONDS.seconds)
+                    ui.clearNotice(notice)
+                }
+            }
+        }
 
         setContent {
             session = LocalSession.current
             LaunchedEffect(session) {
                 if (session != null) {
-                    val permissionsToRequest = arrayOf(
-                        planePermission,
-                        planeCoarsePermission,
-                        cameraPermission,
-                        eyePermission,
-                        handPermission,
-                        audioPermission,
-                    )
-
-                    val allGranted = permissionsToRequest.all {
-                        ContextCompat.checkSelfPermission(this@MainActivity, it) == PackageManager.PERMISSION_GRANTED
-                    }
-
-                    if (!allGranted) {
-                        requestPermissionLauncher.launch(permissionsToRequest)
-                    } else {
-                        configureSession()
-                    }
+                    // No permission prompts at launch: the terminal works without sensors,
+                    // and each permission is requested when its feature is first used.
+                    configureSession(enablePlanes = hasPlanePermission())
                 }
             }
 
             MaterialTheme {
                 Subspace {
-                    val agentState by _agentState.collectAsState()
-                    val prompt by _inputPrompt.collectAsState()
-                    val options by _inputOptions.collectAsState()
-                    val detail by _inputDetail.collectAsState()
-                    val isListening by _isListening.collectAsState()
-                    val promptInput by _promptInput.collectAsState()
-                    val viewMode by _viewMode.collectAsState()
-                    val logs by _logs.collectAsState()
+                    val agentState by ui.agentState.collectAsState()
+                    val prompt by ui.inputPrompt.collectAsState()
+                    val options by ui.inputOptions.collectAsState()
+                    val detail by ui.inputDetail.collectAsState()
+                    val isListening by ui.isListening.collectAsState()
+                    val promptInput by ui.promptInput.collectAsState()
+                    val viewMode by ui.viewMode.collectAsState()
+                    val transcript by ui.transcript.collectAsState()
+                    val activity by ui.activity.collectAsState()
+                    val notice by ui.notice.collectAsState()
+                    val pendingSendSeconds by ui.pendingSendSeconds.collectAsState()
                     val connectionState by bridge.connectionState.collectAsState()
                     val sessions by bridge.sessionsFlow.collectAsState()
                     val sessionsFetched by bridge.sessionsFetched.collectAsState()
 
+                    // The glance HUD is a strip that grows only while a choice is pending.
+                    val glance = viewMode == TerminalUiStateHolder.VIEW_MODE_HUD &&
+                        connectionState == "CONNECTED" &&
+                        bridge.currentSessionId != null
+                    val panelWidth = if (glance) GlancePresentation.PANEL_WIDTH_DP else FULL_PANEL_WIDTH_DP
+                    val panelHeight = if (glance) {
+                        GlancePresentation.panelHeightDp(
+                            GlancePresentation.content(
+                                agentState = agentState,
+                                prompt = prompt,
+                                detail = detail,
+                                options = options,
+                                activity = activity,
+                                isListening = isListening,
+                                notice = notice,
+                                pendingSendSeconds = pendingSendSeconds,
+                                promptInput = promptInput,
+                            ),
+                        )
+                    } else {
+                        FULL_PANEL_HEIGHT_DP
+                    }
+
                     val panelModifier = SubspaceModifier
-                        .width(520.dp)
-                        .height(380.dp)
+                        .width(panelWidth.dp)
+                        .height(panelHeight.dp)
                         .let { modifier ->
-                            if (viewMode == "SPACE") {
-                                modifier.movable()
+                            if (viewMode == TerminalUiStateHolder.VIEW_MODE_SPACE) {
+                                // The default is a starting point: the user can drag the panel larger.
+                                modifier
+                                    .resizable(minimumSize = DpVolumeSize(MIN_PANEL_WIDTH_DP.dp, MIN_PANEL_HEIGHT_DP.dp, 0.dp))
+                                    .movable()
                             } else {
                                 modifier
                             }
@@ -343,7 +481,7 @@ class MainActivity : ComponentActivity() {
                             prompt = prompt,
                             detail = detail,
                             options = options,
-                            logs = logs,
+                            transcript = transcript,
                             connectionState = connectionState,
                             sessions = sessions,
                             sessionsFetched = sessionsFetched,
@@ -351,11 +489,16 @@ class MainActivity : ComponentActivity() {
                             isListening = isListening,
                             viewMode = viewMode,
                             promptInput = promptInput,
-                            onPromptInputChange = { text -> _promptInput.value = text },
-                            onViewModeToggle = {
-                                _viewMode.value = if (viewMode == "SPACE") "HUD" else "SPACE"
+                            activity = activity,
+                            notice = notice,
+                            pendingSendSeconds = pendingSendSeconds,
+                            onPromptInputChange = { text ->
+                                // Editing a dictated prompt takes it back from the auto-send.
+                                cancelPendingSend()
+                                ui.setPromptInput(text)
                             },
-                            onStartDictation = { startVoiceDictation() },
+                            onViewModeToggle = { ui.toggleViewMode() },
+                            onStartDictation = { onDictationRequested() },
                             onStopDictation = { stopVoiceDictation() },
                             onConnect = { host, token ->
                                 bridge.activeHost = host
@@ -366,16 +509,15 @@ class MainActivity : ComponentActivity() {
                                 bridge.connectToSession(sessionId)
                             },
                             onDisconnect = {
+                                cancelPendingSend()
                                 bridge.disconnect()
-                                _agentState.value = "IDLE"
+                                ui.setAgentState("IDLE")
                             },
                             onInterrupt = {
                                 bridge.submitInterrupt()
                             },
-                            onSubmitPrompt = { text ->
-                                bridge.submitPrompt(text)
-                                _promptInput.value = ""
-                            },
+                            onSubmitPrompt = { text -> submitPromptNow(text) },
+                            onCancelPendingSend = { cancelPendingSend() },
                             onOptionSelected = { option -> submitAgentInput(option) },
                             onTrigger = { triggerPerceptionPipeline() },
                         )
@@ -383,5 +525,21 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private companion object {
+        const val FULL_PANEL_WIDTH_DP = 960
+        const val FULL_PANEL_HEIGHT_DP = 680
+        const val MIN_PANEL_WIDTH_DP = 520
+        const val MIN_PANEL_HEIGHT_DP = 380
+
+        /** How long a dictated prompt waits, cancellable, before it is sent. */
+        const val SEND_CANCEL_WINDOW_SECONDS = 3
+        const val NOTICE_VISIBLE_SECONDS = 6
+
+        const val MIC_RATIONALE =
+            "Microphone: used only while you dictate. The transcript goes to your paired workstation."
+        const val SENSOR_RATIONALE =
+            "Gaze, hand, camera and scene data anchor a spoken request. The transcript and gaze ray go to Gemini."
     }
 }

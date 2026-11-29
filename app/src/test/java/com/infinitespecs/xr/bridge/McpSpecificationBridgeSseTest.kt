@@ -46,11 +46,31 @@ class McpSpecificationBridgeSseTest {
     }
 
     @Test
-    fun `text_delta event is forwarded verbatim to the log stream`() = runTest {
+    fun `text_delta event is forwarded verbatim to the transcript stream`() = runTest {
         val bridge = McpSpecificationBridge()
-        bridge.inboundLogStream.test {
+        bridge.inboundTranscriptStream.test {
             bridge.parseAndProcessSsePayload("""{"type":"text_delta","text":"partial output"}""")
-            assertEquals("partial output", awaitItem())
+            assertEquals(McpSpecificationBridge.TranscriptEvent.AgentText("partial output"), awaitItem())
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `user_prompt event is a prompt echo, not agent text`() = runTest {
+        val bridge = McpSpecificationBridge()
+        bridge.inboundTranscriptStream.test {
+            bridge.parseAndProcessSsePayload("""{"type":"user_prompt","text":"tell me about this repo"}""")
+            assertEquals(McpSpecificationBridge.TranscriptEvent.UserPrompt("tell me about this repo"), awaitItem())
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `text_end status closes the current text block`() = runTest {
+        val bridge = McpSpecificationBridge()
+        bridge.inboundTranscriptStream.test {
+            bridge.parseAndProcessSsePayload("""{"type":"status","state":"text_end","sessionId":"s1"}""")
+            assertEquals(McpSpecificationBridge.TranscriptEvent.AgentTextEnd, awaitItem())
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -145,7 +165,7 @@ class McpSpecificationBridgeSseTest {
         val bridge = McpSpecificationBridge()
         turbineScope {
             val states = bridge.inboundStateStream.testIn(backgroundScope)
-            val logs = bridge.inboundLogStream.testIn(backgroundScope)
+            val transcript = bridge.inboundTranscriptStream.testIn(backgroundScope)
 
             bridge.parseAndProcessSsePayload(
                 """{"type":"result","success":true,"text":"Done","sessionId":"s1","costUsd":0.05,"turns":3}""",
@@ -154,7 +174,7 @@ class McpSpecificationBridgeSseTest {
             val payload = states.awaitItem()
             assertEquals("SUCCESS", payload.state)
             assertEquals("Session complete. Cost: \$0.050 (3 turns)", payload.log)
-            assertEquals("Result: SUCCESS - Done", logs.awaitItem())
+            assertEquals(McpSpecificationBridge.TranscriptEvent.Result(success = true, text = "Done"), transcript.awaitItem())
         }
     }
 
